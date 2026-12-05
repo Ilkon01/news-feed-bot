@@ -1725,13 +1725,15 @@ def main():
 
     send_limit = config.get("max_per_run", 0) or 10**9
 
-    # Не больше max_per_hour новостей за час. Запуски каждые 30 минут,
-    # поэтому при max_per_run 3 и max_per_hour 5 выходит 3 в начале
-    # часа и 2 в половине. Окно 55 минут, а не 60: запуск ровно через
-    # час после предыдущего иначе мог бы ещё «видеть» его новости.
+    # Не больше max_per_hour новостей за час. Запуски каждые 30 минут:
+    # при max_per_run 5 все 5 приходят в начале часа, а запуск в половине
+    # часа пропускается (при max_per_run 3 было бы 3 + 2). Окно меньше
+    # часа (по умолчанию 50 минут): запуск в начале следующего часа не
+    # должен «видеть» новости предыдущего, даже если тот затянулся
+    # и отправил последнюю новость в :06.
     per_hour = config.get("max_per_hour", 0)
     if per_hour:
-        hour_ago = time.time() - 55 * 60
+        hour_ago = time.time() - config.get("hour_window_minutes", 50) * 60
         sent_hour = sum(1 for r in state["recent_ru"] if r.get("ts", 0) > hour_ago)
         send_limit = max(0, min(send_limit, per_hour - sent_hour))
         if send_limit == 0:
