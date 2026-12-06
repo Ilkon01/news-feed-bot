@@ -127,6 +127,7 @@ def load_state():
     state.setdefault("seen", [])
     state.setdefault("recent", [])     # оригинальные заголовки
     state.setdefault("recent_ru", [])  # русские заголовки после перевода
+    state.setdefault("pending", [])    # готовые новости, ждущие отправки
     # старая память с полными адресами — переводим в отпечатки
     keys = [k if SEEN_KEY.fullmatch(k) else seen_key(k) for k in state["seen"]]
     state["seen"] = list(dict.fromkeys(keys))
@@ -1654,18 +1655,19 @@ def post_weather(config, state):
 
 def local_now(config):
     offset = config.get("utc_offset", (config.get("weather") or {}).get("utc_offset", 5))
-    return datetime.now(timezone.utc) + timedelta(hours=offset)
+    return datetime.fromtimestamp(time.time(), tz=timezone.utc) + timedelta(hours=offset)
 
 
-def in_quiet_hours(config):
+def in_quiet_hours(config, hour=None):
     """Ночью новости не присылаются. Расписание и так не запускает бота
     в это время, но GitHub иногда запускает с опозданием — эта проверка
-    не даёт опоздавшему запуску прислать новости после полуночи."""
+    не даёт опоздавшему запуску прислать новости после полуночи.
+    hour — проверить другой час (по умолчанию текущий)."""
     q = config.get("quiet_hours") or {}
     if not q:
         return False
     start, end = q.get("from", 0), q.get("to", 5)
-    h = local_now(config).hour
+    h = local_now(config).hour if hour is None else hour
     return start <= h < end if start < end else (h >= start or h < end)
 
 
@@ -1721,26 +1723,50 @@ def main():
     seen = set(state["seen"])
     new_ids = []
     sent = 0
-    kz_sent = 0
 
-    send_limit = config.get("max_per_run", 0) or 10**9
+    # ОЧЕРЕДЬ И ПАЧКИ (с 06.12.2026). Владелец хочет 5 новостей разом
+    # в начале часа. Раньше каждый запуск сразу слал то, что набрал:
+    # годных новостей за полчаса часто меньше 5, и выходило 3 + 2 или
+    # 1 + 4. Теперь запуск в половине часа только готовит новости
+    # и откладывает их в очередь state["pending"], а запуск в начале
+    # часа добирает очередь и отправляет пачку целиком.
+    per_hour = config.get("max_per_hour", 0) or config.get("max_per_run", 5) or 5
+    batch_send = config.get("batch_send", True)
+    offset = config.get("utc_offset", 5)
+    now_local = datetime.fromtimestamp(time.time(), tz=timezone.utc) + timedelta(hours=offset)
+    send_slot = (not batch_send) or now_local.minute < 30
+    # Счёт по часам Алматы, а не «за последние 50 минут»: при скользящем
+    # окне новости из :30 урезали лимит следующего часа (6.12.2026).
+    hour_start = time.time() - now_local.minute * 60 - now_local.second
+    sent_hour = sum(1 for r in state["recent_ru"] if r.get("ts", 0) >= hour_start)
 
-    # Не больше max_per_hour новостей за час. Запуски каждые 30 минут:
-    # при max_per_run 5 все 5 приходят в начале часа, а запуск в половине
-    # часа пропускается (при max_per_run 3 было бы 3 + 2). Окно меньше
-    # часа (по умолчанию 50 минут): запуск в начале следующего часа не
-    # должен «видеть» новости предыдущего, даже если тот затянулся
-    # и отправил последнюю новость в :06.
-    per_hour = config.get("max_per_hour", 0)
-    if per_hour:
-        hour_ago = time.time() - config.get("hour_window_minutes", 50) * 60
-        sent_hour = sum(1 for r in state["recent_ru"] if r.get("ts", 0) > hour_ago)
-        send_limit = max(0, min(send_limit, per_hour - sent_hour))
-        if send_limit == 0:
-            print(f"За последний час уже отправлено {sent_hour} — "
-                  f"лимит {per_hour} в час, этот запуск пропускаю.")
-            save_state(state, memory_hours)
-            return
+    pending_max_age = config.get("pending_max_age_hours", 3) * 3600
+    stale = [p for p in state["pending"] if time.time() - p.get("ts", 0) > pending_max_age]
+    if stale:
+        print(f"Из очереди убрано устаревших новостей: {len(stale)}")
+    state["pending"] = [p for p in state["pending"] if p not in stale]
+
+    to_send = max(0, per_hour - sent_hour) if send_slot else 0
+    if not batch_send:
+        to_send = min(to_send, config.get("max_per_run", per_hour) or per_hour)
+    # Сколько новостей должно лежать в очереди к концу этапа подготовки:
+    # в начале часа — сколько отправим, в половине — запас на следующий час
+    fill_target = to_send if send_slot else per_hour
+    print(f"{'Отправка' if send_slot else 'Подготовка'}: в этом часу уже "
+          f"отправлено {sent_hour}, в очереди {len(state['pending'])}, "
+          f"отправить сейчас {to_send}")
+    if len(state["pending"]) >= fill_target and to_send == 0:
+        print("Очередь полна, отправлять пока нечего — этот запуск пропускаю.")
+        save_state(state, memory_hours)
+        return
+    # Подготовка перед ночью бессмысленна: до утренней отправки
+    # отложенные новости устареют (pending_max_age_hours).
+    if not send_slot and in_quiet_hours(config, (now_local.hour + 1) % 24):
+        print("Следующий час — тихий, готовить новости незачем.")
+        save_state(state, memory_hours)
+        return
+    # Очередь уже набрана — ленты и Gemini не нужны, сразу отправка
+    need_more = len(state["pending"]) < fill_target
 
     ai_limit = config.get("max_ai_calls_per_run", 30)
     max_age = config.get("max_age_hours", 4)
@@ -1752,7 +1778,9 @@ def main():
     min_desc = config.get("min_description_chars", 1500)
     attempts = config.get("max_text_attempts", 3)
     kz_share = config.get("kz_share", 0)
-    kz_limit = max(1, round(send_limit * kz_share)) if kz_share else 10**9
+    # лимит казахстанских новостей — на одну пачку
+    kz_limit = max(1, round(per_hour * kz_share)) if kz_share else 10**9
+    kz_sent = sum(1 for p in state["pending"] if p.get("kz"))
     patterns = build_keyword_patterns(config.get("keywords", []))
     blocked_list = config.get("blocked_sources", [])
     url_parts = config.get("blocked_url_parts", [])
@@ -1764,7 +1792,7 @@ def main():
     per_source_day = config.get("max_per_source_per_day", 0) or 10**9
     day_ago_ts = time.time() - 24 * 3600
     src_day = {}
-    for r in state["recent_ru"]:
+    for r in state["recent_ru"] + state["pending"]:
         if r.get("src") and r.get("ts", 0) > day_ago_ts:
             src_day[r["src"]] = src_day.get(r["src"], 0) + 1
     ru_dups = 0
@@ -1775,8 +1803,11 @@ def main():
     # Сбор
     # ленты качаем параллельно — так сбор занимает секунды, а не минуту
     items = []
+    feeds = config.get("world_news_rss", []) if need_more else []
+    if not need_more:
+        print("В очереди уже достаточно новостей — ленты не скачиваю.")
     with ThreadPoolExecutor(max_workers=10) as pool:
-        for got, log in pool.map(fetch_rss, config.get("world_news_rss", [])):
+        for got, log in pool.map(fetch_rss, feeds):
             print(log)
             items += got
 
@@ -1813,8 +1844,9 @@ def main():
     print(f"Прошло отсев по словам: {len(candidates)}")
 
     # ШАГ 3 — дедупликация
-    unique, duplicates = deduplicate(candidates, threshold, state["recent"],
-                                     min_common)
+    queued_orig = [{"tokens": p.get("orig_tokens", [])} for p in state["pending"]]
+    unique, duplicates = deduplicate(candidates, threshold,
+                                     state["recent"] + queued_orig, min_common)
     for i in duplicates:
         new_ids.append(i["id"])
     print(f"После склейки дублей осталось: {len(unique)} (убрано {len(duplicates)})")
@@ -1839,7 +1871,8 @@ def main():
         # 40 заголовков — это около 4 часов: вчерашние повторы оценка
         # не видела. 150 — больше суток.
         n_recent = config.get("rank_recent_titles", 150)
-        recent_titles = [r["title"] for r in state["recent_ru"][-n_recent:]
+        recent_titles = [r["title"] for r in
+                         (state["recent_ru"] + state["pending"])[-n_recent:]
                          if r.get("title")]
         scores = rank_candidates(pool, recent_titles, config)
         if scores is None:
@@ -1899,8 +1932,13 @@ def main():
     ai_failed = 0
     models_used = {}
     out_of_time = False
+    # лимит изданию — на одну пачку, считая уже отложенное в очередь
     src_sent = {}
+    for p in state["pending"]:
+        if p.get("src"):
+            src_sent[p["src"]] = src_sent.get(p["src"], 0) + 1
     src_skipped = 0
+    prepared = 0
 
     def call_ai(it, note=""):
         nonlocal ai_used, last_call
@@ -1930,7 +1968,7 @@ def main():
             new_ids.remove(it["id"])
 
     for item in batch:
-        if sent >= send_limit or ai_used >= ai_limit:
+        if len(state["pending"]) >= fill_target or ai_used >= ai_limit:
             break
         # Запас до лимита GitHub: одно обращение к Gemini может занять
         # до 3 минут, если все модели тормозят.
@@ -1982,7 +2020,7 @@ def main():
         # суточной границы.
         recent_from = time.time() - config.get("write_recent_hours", 36) * 3600
         best["_recent_titles"] = [
-            r["title"] for r in state["recent_ru"]
+            r["title"] for r in state["recent_ru"] + state["pending"]
             if r.get("title") and r.get("ts", 0) > recent_from
         ][-config.get("write_recent_titles", 160):]
 
@@ -2036,29 +2074,50 @@ def main():
             continue
 
         # второй этап склейки — уже по русскому тексту
-        repeat, ru_tokens = is_repeat_ru(data, state["recent_ru"], threshold)
+        repeat, ru_tokens = is_repeat_ru(data, state["recent_ru"] + state["pending"],
+                                         threshold)
         if repeat:
             ru_dups += 1
             print(f"  дубль по смыслу, не шлю: «{data.get('title_ru','')[:50]}»")
             continue
 
+        # Готовая новость — в очередь. Отправит её запуск в начале часа
+        # (или этот же, если сейчас начало часа).
         best["sources_count"] = len(group)
-        if send_telegram(format_message(best, data, config)):
-            sent += 1
-            if is_kz:
-                kz_sent += 1
-            src_sent[best["source"]] = src_sent.get(best["source"], 0) + 1
-            state["recent"].append(
-                {"tokens": sorted(item["tokens"]), "ts": time.time()}
-            )
-            # заголовок нужен оценке: она сверяет новых кандидатов
-            # с уже отправленным
-            state["recent_ru"].append(
-                {"tokens": sorted(ru_tokens), "ts": time.time(),
-                 "title": data.get("title_ru", ""), "src": best["source"]}
-            )
-            src_day[best["source"]] = src_day.get(best["source"], 0) + 1
-            persist()
+        state["pending"].append({
+            "text": format_message(best, data, config),
+            "title": data.get("title_ru", ""),
+            "tokens": sorted(ru_tokens),
+            "orig_tokens": sorted(item["tokens"]),
+            "src": best["source"],
+            "kz": bool(is_kz),
+            "ts": time.time(),
+        })
+        prepared += 1
+        if is_kz:
+            kz_sent += 1
+        src_sent[best["source"]] = src_sent.get(best["source"], 0) + 1
+        src_day[best["source"]] = src_day.get(best["source"], 0) + 1
+        persist()
+
+    # Отправка пачки: в начале часа — всё, что накопилось, до to_send
+    kz_in_batch = 0
+    while sent < to_send and state["pending"]:
+        post = state["pending"][0]
+        if not send_telegram(post["text"]):
+            print("  Telegram не принял новость — оставляю её в очереди")
+            break
+        state["pending"].pop(0)
+        sent += 1
+        kz_in_batch += 1 if post.get("kz") else 0
+        now_ts = time.time()
+        state["recent"].append({"tokens": post.get("orig_tokens", []), "ts": now_ts})
+        # заголовок нужен оценке и проверке повторов: они сверяют новых
+        # кандидатов с уже отправленным
+        state["recent_ru"].append({"tokens": post.get("tokens", []), "ts": now_ts,
+                                   "title": post.get("title", ""),
+                                   "src": post.get("src")})
+        persist()
 
     state["seen"] = state["seen"] + [seen_key(x) for x in new_ids]
     save_state(state, memory_hours)
@@ -2078,7 +2137,9 @@ def main():
         f"Отсеяно как дубль после перевода: {ru_dups}. "
         f"Отложено по балансу Казахстан/мир: {kz_skipped}. "
         f"Отложено по лимиту на издание: {src_skipped}. "
-        f"Отправлено сообщений: {sent} (из них о Казахстане: {kz_sent})"
+        f"Подготовлено: {prepared}. "
+        f"Отправлено сообщений: {sent} (из них о Казахстане: {kz_in_batch}). "
+        f"В очереди осталось: {len(state['pending'])}"
     )
 
 
